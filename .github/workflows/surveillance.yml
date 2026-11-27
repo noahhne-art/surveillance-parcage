@@ -2,6 +2,7 @@
 #  Surveillance du parcage Paris FC — PSG vs Paris FC, 12/12/2026
 #  Toutes les 5 minutes, GitHub lit la billetterie et les actus du PFC
 #  et t'envoie une notification sur ton téléphone (appli ntfy).
+#  Quand la réservation s'ouvre : alerte forte toutes les 5 min, jusqu'au bouton « J'ai vu, stop ».
 #  Ce programme N'ACHÈTE RIEN : c'est toi qui achètes avec ton compte.
 # =====================================================================
 name: Surveillance parcage PFC
@@ -79,6 +80,7 @@ jobs:
           # ----------------------------------------------------------------------------
           NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
           NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
+          NTFY_TOPIC_VU = os.environ.get("NTFY_TOPIC_VU", "").strip() or (NTFY_TOPIC + "-vu")
           PAGE_DU_MATCH = os.environ.get("PAGE_DU_MATCH", "").strip()
           STATUT_TOUTES_LES_MINUTES = int(os.environ.get("STATUT_TOUTES_LES_MINUTES", "10") or 0)
           FIN_SURVEILLANCE = os.environ.get("FIN_SURVEILLANCE", "2026-12-12T19:30")
@@ -256,7 +258,7 @@ jobs:
           ENVOYEES = []
 
 
-          def notifier(titre, message, priorite=3, tags=None, lien=None):
+          def notifier(titre, message, priorite=3, tags=None, lien=None, boutons=None):
               print(f"\n[NOTIF p{priorite}] {titre}\n{message}\n")
               ENVOYEES.append((priorite, titre))
               if not NTFY_TOPIC:
@@ -267,6 +269,8 @@ jobs:
                   donnees["tags"] = tags
               if lien:
                   donnees["click"] = lien
+              if boutons:
+                  donnees["actions"] = boutons
               requete = urllib.request.Request(
                   NTFY_SERVER + "/",
                   data=json.dumps(donnees).encode("utf-8"),
@@ -276,6 +280,66 @@ jobs:
                   urllib.request.urlopen(requete, timeout=20).read()
               except Exception as e:
                   print("Notification non envoyée :", e)
+
+
+          # ----------------------------------------------------------------------------
+          # Alarme forte : répétée à chaque vérification jusqu'au bouton « J'ai vu »
+          # ----------------------------------------------------------------------------
+          ALARME_CE_TOUR = []
+
+
+          def boutons_alarme(lien):
+              boutons = []
+              if lien:
+                  boutons.append({"action": "view", "label": "Ouvrir la page", "url": lien})
+              boutons.append({"action": "http", "label": "J'ai vu, stop", "url": f"{NTFY_SERVER}/{NTFY_TOPIC_VU}",
+                              "method": "POST", "body": "vu", "clear": True})
+              return boutons
+
+
+          def alarme(etat, titre, message, lien=None):
+              """Alerte maximale. Elle sera répétée toutes les 5 min tant que tu n'appuies pas sur « J'ai vu »."""
+              notifier(titre, message + "\n\nAppuie sur « J'ai vu, stop » pour arrêter les rappels.",
+                       5, ["rotating_light", "soccer"], lien, boutons_alarme(lien))
+              ancienne = etat.get("alarme") or {}
+              etat["alarme"] = {
+                  "depuis": ancienne.get("depuis", time.time()),
+                  "titre": titre, "message": message, "lien": lien,
+                  "rappels": ancienne.get("rappels", 0),
+              }
+              ALARME_CE_TOUR.append(titre)
+
+
+          def deja_vu(depuis):
+              """Regarde si tu as appuyé sur « J'ai vu » depuis le début de l'alarme."""
+              if not NTFY_TOPIC:
+                  return False
+              url = f"{NTFY_SERVER}/{NTFY_TOPIC_VU}/json?poll=1&since={int(depuis)}"
+              try:
+                  with urllib.request.urlopen(url, timeout=20) as r:
+                      for ligne in r.read().decode("utf-8", "replace").splitlines():
+                          try:
+                              if json.loads(ligne).get("event") == "message":
+                                  return True
+                          except ValueError:
+                              pass
+              except Exception as e:
+                  print("Impossible de vérifier le bouton « J'ai vu » :", e)
+              return False
+
+
+          def gerer_rappel(etat):
+              a = etat.get("alarme")
+              if not a or ALARME_CE_TOUR:
+                  return
+              if deja_vu(a["depuis"]):
+                  etat.pop("alarme", None)
+                  notifier("👍 OK, j'arrête les rappels", "Bien reçu. Je continue de surveiller.", 2, ["thumbsup"])
+                  return
+              a["rappels"] = a.get("rappels", 0) + 1
+              notifier(f"🔁 RAPPEL : {a['titre']}",
+                       f"{a['message']}\n\n(Rappel n°{a['rappels']}. Appuie sur « J'ai vu, stop » pour arrêter.)",
+                       5, ["rotating_light", "soccer"], a.get("lien"), boutons_alarme(a.get("lien")))
 
 
           # ----------------------------------------------------------------------------
@@ -382,9 +446,8 @@ jobs:
                               if psg and cible:
                                   pages_match.add(u)
                       if psg and cible:
-                          notifier(f"🚨 Nouvelle page PSG - Paris FC sur {nom} !",
-                                   f"{t}\n{u}\n\nVa voir tout de suite avec ton compte abonné.",
-                                   5, ["rotating_light", "soccer"], u)
+                          alarme(etat, f"🚨 Nouvelle page PSG - Paris FC sur {nom} !",
+                                 f"{t}\n{u}\n\nVa voir tout de suite avec ton compte abonné.", u)
                       elif psg:
                           notifier(f"👀 Nouvelle page qui parle du PSG ({nom})",
                                    f"{t}\n{u}\n\nVérifie que c'est bien le match du 12 décembre au Parc.",
@@ -406,10 +469,9 @@ jobs:
                       if ex["fort"]:
                           vu_maintenant = True
                           if not etat["match_vu"].get(url):
-                              notifier(f"🚨 PSG - Paris FC apparaît sur {nom} !",
-                                       f"{ex['texte']}\n\nC'est peut-être juste l'annonce du match : connecte-toi "
-                                       "avec ton compte abonné et regarde s'il y a un bouton pour acheter.",
-                                       5, ["rotating_light", "soccer"], url)
+                              alarme(etat, f"🚨 PSG - Paris FC apparaît sur {nom} !",
+                                     f"{ex['texte']}\n\nC'est peut-être juste l'annonce du match : connecte-toi "
+                                     "avec ton compte abonné et regarde s'il y a un bouton pour acheter.", url)
                               etat["match_vu"][url] = True
                       elif nouveau and not premier:
                           notifier(f"👀 Le PSG est mentionné sur {nom}", ex["texte"], 4, ["eyes"], url)
@@ -436,10 +498,11 @@ jobs:
               etat["statut_match"][url] = statut
               if statut != ancien:
                   if statut == "ouvert":
-                      notifier("🟢 Bouton RÉSERVER visible !",
-                               f"La page du match affiche un bouton pour réserver.\n{url}\n\nVas-y maintenant.",
-                               5, ["white_check_mark", "soccer"], url)
+                      alarme(etat, "🟢 RÉSERVATION OUVERTE : bouton RÉSERVER visible !",
+                             f"La page du match affiche un bouton pour réserver.\n{url}\n\nVas-y maintenant.", url)
                   elif ancien is not None:
+                      if ancien == "ouvert":
+                          etat.pop("alarme", None)  # plus de bouton Réserver : on arrête les rappels
                       notifier("ℹ️ La page du match a changé", f"Nouvel état : {statut}\n{url}", 3, ["information_source"], url)
               resume.append(f"🎟️ Page du match : {statut}")
               return statut == "ouvert"
@@ -482,6 +545,10 @@ jobs:
               for u in sorted(pages_match)[:4]:
                   if verifier_page_match(etat, u, resume, auto=True):
                       quelque_chose = True
+
+              gerer_rappel(etat)
+              if etat.get("alarme"):
+                  quelque_chose = True
 
               heure = maintenant.strftime("%d/%m à %Hh%M")
               ecoule = (time.time() - float(etat.get("dernier_statut", 0))) / 60
