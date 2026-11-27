@@ -1,0 +1,527 @@
+# =====================================================================
+#  Surveillance du parcage Paris FC — PSG vs Paris FC, 12/12/2026
+#  Toutes les 10 minutes, GitHub lit la billetterie et les actus du PFC
+#  et t'envoie une notification sur ton téléphone (appli ntfy).
+#  Ce programme N'ACHÈTE RIEN : c'est toi qui achètes avec ton compte.
+# =====================================================================
+name: Surveillance parcage PFC
+
+on:
+  schedule:
+    - cron: "3-59/10 * * * *"   # toutes les 10 minutes (GitHub peut parfois avoir un peu de retard)
+  workflow_dispatch:            # bouton "Run workflow" pour faire un test
+
+env:
+  # ---------------- TES RÉGLAGES (tu peux modifier ici) ----------------
+  NTFY_TOPIC: "parcage-pfc-2xep72ubcr"   # le nom à taper dans l'appli ntfy pour recevoir les notifs
+  STATUT_TOUTES_LES_MINUTES: "10"        # message silencieux "pas encore" : 10 = à chaque vérif, 60 = 1 fois/heure, 0 = jamais
+  PAGE_DU_MATCH: ""                      # si tu trouves la page du match sur la billetterie, colle son adresse entre les guillemets
+  FIN_SURVEILLANCE: "2026-12-12T19:30"   # après cette date, le programme s'arrête tout seul
+  # ---------------------------------------------------------------------
+
+permissions:
+  contents: read
+
+concurrency:
+  group: surveillance-parcage
+  cancel-in-progress: false
+
+jobs:
+  verifier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Récupérer la mémoire de la dernière vérification
+        uses: actions/cache/restore@v4
+        with:
+          path: etat.json
+          key: etat-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: etat-
+
+      - name: Vérifier la billetterie et les actus du PFC
+        shell: bash
+        run: |
+          cat > surveillance.py <<'FIN_DU_SCRIPT'
+          #!/usr/bin/env python3
+          # -*- coding: utf-8 -*-
+          """
+          Surveillance du parcage Paris FC : PSG - Paris FC, samedi 12/12/2026, Parc des Princes.
+
+          Ce programme N'ACHÈTE RIEN. Toutes les 10 minutes, il lit des pages publiques
+          du Paris FC et t'envoie une notification sur ton téléphone (appli ntfy) dès
+          que quelque chose apparaît. Ensuite, c'est toi qui te connectes avec ton
+          compte abonné et qui achètes.
+          """
+
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import traceback
+          import unicodedata
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timezone
+          from html.parser import HTMLParser
+          from urllib.parse import urljoin, urlparse
+
+          try:
+              from zoneinfo import ZoneInfo
+              PARIS = ZoneInfo("Europe/Paris")
+          except Exception:  # pas de base de fuseaux horaires : on reste en UTC
+              PARIS = timezone.utc
+
+          # ----------------------------------------------------------------------------
+          # Réglages (ils se modifient dans le fichier GitHub, partie "env" en haut)
+          # ----------------------------------------------------------------------------
+          NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+          NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
+          PAGE_DU_MATCH = os.environ.get("PAGE_DU_MATCH", "").strip()
+          STATUT_TOUTES_LES_MINUTES = int(os.environ.get("STATUT_TOUTES_LES_MINUTES", "10") or 0)
+          FIN_SURVEILLANCE = os.environ.get("FIN_SURVEILLANCE", "2026-12-12T19:30")
+          FICHIER_ETAT = os.environ.get("FICHIER_ETAT", "etat.json")
+          TEST_MANUEL = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+
+          PAGES = [
+              {"nom": "Billetterie PFC", "url": "https://billetterie.parisfc.fr/fr/", "genre": "billetterie"},
+              {"nom": "Revente PFC (Seconde Chance)", "url": "https://secondechance.parisfc.fr/", "genre": "billetterie"},
+              {"nom": "Actualités PFC", "url": "https://parisfc.fr/actualites/", "genre": "actus"},
+          ]
+          if os.environ.get("PAGES_JSON"):  # utilisé seulement pour les tests
+              PAGES = json.loads(os.environ["PAGES_JSON"])
+
+          NAVIGATEUR = (
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+          )
+
+          # ----------------------------------------------------------------------------
+          # Mots recherchés (le texte est mis en minuscules et sans accents avant)
+          # ----------------------------------------------------------------------------
+          PSG = re.compile(r"paris[ -]saint[ -]germain|\bpsg\b|\bparis sg\b")
+          LIEU_DATE = re.compile(r"parc des princes|12[/.-]12|\b12 dec|samedi 12|journee 14|\bj14\b")
+          LIEN_PSG = re.compile(r"psg|saint-germain|saint_germain|parc-des-princes|parc des princes|derby")
+          LIEN_ACTU = re.compile(r"parc-des-princes|parc des princes|deplacement|derby|psg|saint-germain|supporters")
+          OUVERT = re.compile(r"\breserver\b|\bje reserve\b|ajouter au panier|offres? ouvertes?|opened offers")
+          FERME = re.compile(
+              r"\bcomplet\b|\bepuise|aucune offre|bientot|prochainement|m'alerter|indisponible|vente terminee"
+          )
+          CONNEXION = re.compile(r"connectez-vous|se connecter|identifiez-vous|reserve aux abonnes|espace abonne")
+          BLOQUE = re.compile(
+              r"captcha|access denied|acces refuse|verify you are human|attention required|just a moment"
+              r"|vous avez ete bloque|request blocked|pardon our interruption"
+          )
+
+
+          def simple(texte):
+              """Minuscules, sans accents, espaces nettoyés."""
+              t = unicodedata.normalize("NFKD", texte or "")
+              t = "".join(c for c in t if not unicodedata.combining(c))
+              t = t.lower().replace("’", "'").replace("–", "-").replace("—", "-")
+              return re.sub(r"\s+", " ", t).strip()
+
+
+          def empreinte(texte):
+              return hashlib.sha1(simple(texte).encode("utf-8")).hexdigest()[:16]
+
+
+          # ----------------------------------------------------------------------------
+          # Lecture d'une page web
+          # ----------------------------------------------------------------------------
+          class Lecteur(HTMLParser):
+              IGNORES = {"script", "style", "noscript", "template", "svg", "head"}
+              BLOCS = {
+                  "p", "div", "li", "ul", "ol", "tr", "td", "th", "table", "section", "article",
+                  "header", "footer", "nav", "main", "aside", "h1", "h2", "h3", "h4", "h5", "h6",
+                  "br", "hr", "button", "form", "label", "option", "dt", "dd",
+              }
+
+              def __init__(self, base):
+                  super().__init__(convert_charrefs=True)
+                  self.base = base
+                  self.cache = 0
+                  self.morceaux = []
+                  self.liens = []
+                  self._lien = None
+
+              def handle_starttag(self, tag, attrs):
+                  if tag in self.IGNORES:
+                      self.cache += 1
+                      return
+                  if tag in self.BLOCS:
+                      self.morceaux.append("\n")
+                  if tag == "a":
+                      href = dict(attrs).get("href") or ""
+                      if href and not href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                          self._lien = [urljoin(self.base, href).split("#")[0], []]
+
+              def handle_endtag(self, tag):
+                  if tag in self.IGNORES:
+                      self.cache = max(0, self.cache - 1)
+                      return
+                  if tag in self.BLOCS:
+                      self.morceaux.append("\n")
+                  if tag == "a" and self._lien:
+                      texte = " ".join(" ".join(self._lien[1]).split())
+                      self.liens.append((self._lien[0], texte))
+                      self._lien = None
+
+              def handle_data(self, data):
+                  if self.cache:
+                      return
+                  self.morceaux.append(data)
+                  if self._lien is not None:
+                      self._lien[1].append(data)
+
+              def lignes(self):
+                  texte = "".join(self.morceaux)
+                  return [" ".join(l.split()) for l in texte.split("\n") if l.strip()]
+
+
+          def telecharger(url):
+              requete = urllib.request.Request(url, headers={
+                  "User-Agent": NAVIGATEUR,
+                  "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                  "Accept-Language": "fr-FR,fr;q=0.9",
+              })
+              with urllib.request.urlopen(requete, timeout=30) as reponse:
+                  brut = reponse.read()
+                  encodage = reponse.headers.get_content_charset() or "utf-8"
+                  return reponse.geturl(), brut.decode(encodage, errors="replace")
+
+
+          def decrire_erreur(e):
+              if isinstance(e, urllib.error.HTTPError):
+                  if e.code in (401, 403, 429):
+                      return f"erreur {e.code} : le site bloque peut-être les programmes automatiques"
+                  if e.code == 404:
+                      return "erreur 404 : page introuvable"
+                  return f"erreur {e.code} du site"
+              if isinstance(e, urllib.error.URLError):
+                  return "site injoignable"
+              if "timed out" in str(e).lower():
+                  return "le site met trop de temps à répondre"
+              return f"erreur ({type(e).__name__})"
+
+
+          def lire_page(url):
+              """Renvoie {'ok': True, 'lignes': [...], 'liens': [(url, texte)]} ou {'ok': False, 'erreur': '...'}"""
+              dernier = None
+              for essai in range(2):
+                  try:
+                      url_finale, html = telecharger(url)
+                      break
+                  except Exception as e:  # on réessaie une fois après 5 s
+                      dernier = e
+                      if essai == 0:
+                          time.sleep(5)
+              else:
+                  return {"ok": False, "erreur": decrire_erreur(dernier)}
+
+              lecteur = Lecteur(url_finale)
+              try:
+                  lecteur.feed(html)
+                  lecteur.close()
+              except Exception:
+                  pass
+              lignes = lecteur.lignes()
+              tout = simple(" ".join(lignes))
+              if BLOQUE.search(tout) and len(tout) < 3000:
+                  return {"ok": False, "erreur": "page de blocage anti-robot"}
+              if len(tout) < 150:
+                  return {"ok": False, "erreur": "page vide (elle a peut-être besoin d'un vrai navigateur)"}
+              return {"ok": True, "lignes": lignes, "liens": lecteur.liens, "texte": tout}
+
+
+          def etat_de_vente(texte):
+              if OUVERT.search(texte):
+                  return "ouvert"
+              if FERME.search(texte):
+                  return "pas encore / complet"
+              if CONNEXION.search(texte):
+                  return "connexion demandée"
+              return "inconnu"
+
+
+          # ----------------------------------------------------------------------------
+          # Notifications (appli ntfy)
+          # ----------------------------------------------------------------------------
+          ENVOYEES = []
+
+
+          def notifier(titre, message, priorite=3, tags=None, lien=None):
+              print(f"\n[NOTIF p{priorite}] {titre}\n{message}\n")
+              ENVOYEES.append((priorite, titre))
+              if not NTFY_TOPIC:
+                  print("(NTFY_TOPIC vide : notification non envoyée)")
+                  return
+              donnees = {"topic": NTFY_TOPIC, "title": titre, "message": message[:3500], "priority": priorite}
+              if tags:
+                  donnees["tags"] = tags
+              if lien:
+                  donnees["click"] = lien
+              requete = urllib.request.Request(
+                  NTFY_SERVER + "/",
+                  data=json.dumps(donnees).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+              )
+              try:
+                  urllib.request.urlopen(requete, timeout=20).read()
+              except Exception as e:
+                  print("Notification non envoyée :", e)
+
+
+          # ----------------------------------------------------------------------------
+          # Mémoire entre deux vérifications
+          # ----------------------------------------------------------------------------
+          def charger_etat():
+              etat = {}
+              try:
+                  with open(FICHIER_ETAT, encoding="utf-8") as f:
+                      etat = json.load(f)
+              except Exception:
+                  pass
+              for cle, defaut in (("liens", {}), ("extraits", []), ("erreurs", {}), ("match_vu", {}),
+                                  ("statut_match", {}), ("pages_match", []), ("dernier_statut", 0)):
+                  etat.setdefault(cle, defaut)
+              return etat
+
+
+          def sauver_etat(etat):
+              etat["extraits"] = etat["extraits"][-500:]
+              with open(FICHIER_ETAT, "w", encoding="utf-8") as f:
+                  json.dump(etat, f, ensure_ascii=False, indent=1)
+
+
+          # ----------------------------------------------------------------------------
+          # Vérification
+          # ----------------------------------------------------------------------------
+          def gerer_erreur(etat, nom, url, res, resume):
+              """Prévient UNE seule fois quand une page devient illisible, et quand elle redevient lisible."""
+              if not res["ok"]:
+                  if url not in etat["erreurs"]:
+                      notifier(
+                          f"⚠️ {nom} illisible",
+                          f"Je n'arrive pas à lire {url}\n({res['erreur']}).\n"
+                          "Je continue d'essayer toutes les 10 min. En attendant, regarde aussi toi-même.",
+                          3, ["warning"], url,
+                      )
+                  etat["erreurs"][url] = res["erreur"]
+                  resume.append(f"⚠️ {nom} : illisible ({res['erreur']})")
+                  return False
+              if url in etat["erreurs"]:
+                  del etat["erreurs"][url]
+                  notifier(f"✅ {nom} de nouveau lisible", f"La page {url} se lit à nouveau.", 2, ["ok"], url)
+              return True
+
+
+          def extraits_psg(lignes):
+              """Lignes qui parlent du PSG ou du Parc des Princes, avec un peu de contexte."""
+              trouves = []
+              for i, ligne in enumerate(lignes):
+                  s = simple(ligne)
+                  if PSG.search(s) or "parc des princes" in s:
+                      contexte = " | ".join(lignes[max(0, i - 2): i + 4])
+                      sc = simple(contexte)
+                      fort = bool(("parc des princes" in sc) or (PSG.search(sc) and LIEU_DATE.search(sc)))
+                      trouves.append({"cle": empreinte(ligne), "texte": contexte[:400], "fort": fort})
+              return trouves
+
+
+          def verifier_page(etat, page, premier, resume, pages_match):
+              nom, url, genre = page["nom"], page["url"], page.get("genre", "billetterie")
+              res = lire_page(url)
+              if not gerer_erreur(etat, nom, url, res, resume):
+                  return False
+
+              hote = urlparse(url).netloc
+              liens = {}
+              for u, t in res["liens"]:
+                  if u not in liens or (t and not liens[u]):
+                      liens[u] = t
+
+              # 1) Liens intéressants (nouvelles pages)
+              if genre == "actus":
+                  interessants = {u: t for u, t in liens.items()
+                                  if hote in urlparse(u).netloc and "match-center" not in u
+                                  and LIEN_ACTU.search(simple(u + " " + t))}
+              else:
+                  interessants = {u: t for u, t in liens.items()
+                                  if "/catalogue/" in u or LIEN_PSG.search(simple(u + " " + t))}
+
+              # première lecture réussie de cette page : on enregistre ce qui existe déjà, sans alerte
+              premier = premier or url not in etat["liens"]
+              deja_vus = set(etat["liens"].get(url, []))
+              nouveaux = [u for u in interessants if u not in deja_vus]
+              etat["liens"][url] = sorted(deja_vus | set(interessants))
+
+              # Les pages de la billetterie qui parlent du PSG : on les suivra en détail
+              for u, t in interessants.items():
+                  if genre != "actus" and LIEN_PSG.search(simple(u + " " + t)):
+                      pages_match.add(u)
+
+              if not premier:
+                  for u in nouveaux[:8]:
+                      t = interessants[u] or "(sans titre)"
+                      s_lien = simple(u + " " + t)
+                      psg = bool(LIEN_PSG.search(s_lien) or PSG.search(s_lien))
+                      cible = bool(LIEU_DATE.search(s_lien))
+                      if genre != "actus":
+                          # nouvelle page sur la billetterie : on l'ouvre pour voir de quel match il s'agit
+                          detail = lire_page(u)
+                          if detail["ok"]:
+                              psg = psg or bool(PSG.search(detail["texte"]) or "parc des princes" in detail["texte"])
+                              cible = cible or bool(LIEU_DATE.search(detail["texte"]))
+                              if psg and cible:
+                                  pages_match.add(u)
+                      if psg and cible:
+                          notifier(f"🚨 Nouvelle page PSG - Paris FC sur {nom} !",
+                                   f"{t}\n{u}\n\nVa voir tout de suite avec ton compte abonné.",
+                                   5, ["rotating_light", "soccer"], u)
+                      elif psg:
+                          notifier(f"👀 Nouvelle page qui parle du PSG ({nom})",
+                                   f"{t}\n{u}\n\nVérifie que c'est bien le match du 12 décembre au Parc.",
+                                   4, ["eyes"], u)
+                      elif genre == "actus":
+                          notifier(f"📰 Nouvelle actu PFC à lire", f"{t}\n{u}", 4, ["newspaper"], u)
+                      else:
+                          notifier(f"🆕 Nouvelle page sur {nom}",
+                                   f"{t}\n{u}\n\n(Ce n'est peut-être pas le match contre le PSG, vérifie.)",
+                                   3, ["new"], u)
+
+              # 2) Texte de la page qui parle du PSG (seulement pour la billetterie)
+              vu_maintenant = False
+              if genre != "actus":
+                  for ex in extraits_psg(res["lignes"]):
+                      nouveau = ex["cle"] not in etat["extraits"]
+                      if nouveau:
+                          etat["extraits"].append(ex["cle"])
+                      if ex["fort"]:
+                          vu_maintenant = True
+                          if not etat["match_vu"].get(url):
+                              notifier(f"🚨 PSG - Paris FC apparaît sur {nom} !",
+                                       f"{ex['texte']}\n\nC'est peut-être juste l'annonce du match : connecte-toi "
+                                       "avec ton compte abonné et regarde s'il y a un bouton pour acheter.",
+                                       5, ["rotating_light", "soccer"], url)
+                              etat["match_vu"][url] = True
+                      elif nouveau and not premier:
+                          notifier(f"👀 Le PSG est mentionné sur {nom}", ex["texte"], 4, ["eyes"], url)
+
+              if vu_maintenant:
+                  resume.append(f"🟢 {nom} : le match PSG est affiché")
+                  return True
+              if nouveaux and not premier:
+                  resume.append(f"🆕 {nom} : {len(nouveaux)} nouvelle(s) page(s)")
+              else:
+                  resume.append(f"✔️ {nom} : rien de nouveau")
+              return False
+
+
+          def verifier_page_match(etat, url, resume, auto=True):
+              res = lire_page(url)
+              if not gerer_erreur(etat, "Page du match", url, res, resume):
+                  return False
+              if auto and not (PSG.search(res["texte"]) and LIEU_DATE.search(res["texte"])):
+                  resume.append("ℹ️ Une page PSG existe mais ce n'est pas le match du 12/12")
+                  return False
+              statut = etat_de_vente(res["texte"])
+              ancien = etat["statut_match"].get(url)
+              etat["statut_match"][url] = statut
+              if statut != ancien:
+                  if statut == "ouvert":
+                      notifier("🟢 Bouton RÉSERVER visible !",
+                               f"La page du match affiche un bouton pour réserver.\n{url}\n\nVas-y maintenant.",
+                               5, ["white_check_mark", "soccer"], url)
+                  elif ancien is not None:
+                      notifier("ℹ️ La page du match a changé", f"Nouvel état : {statut}\n{url}", 3, ["information_source"], url)
+              resume.append(f"🎟️ Page du match : {statut}")
+              return statut == "ouvert"
+
+
+          def verifier():
+              maintenant = datetime.now(PARIS)
+              etat = charger_etat()
+
+              try:
+                  fin = datetime.fromisoformat(FIN_SURVEILLANCE).replace(tzinfo=PARIS)
+              except Exception:
+                  fin = None
+              if fin and maintenant > fin:
+                  if not etat.get("fin_annoncee"):
+                      notifier("🏁 Surveillance terminée",
+                               "Le match est passé, je m'arrête. Tu peux désactiver le programme sur GitHub "
+                               "(onglet Actions > Surveillance parcage PFC > ... > Disable workflow).", 2, ["checkered_flag"])
+                      etat["fin_annoncee"] = True
+                      sauver_etat(etat)
+                  return
+
+              premier = not etat.get("demarre")
+              resume = []
+              pages_match = set()
+              quelque_chose = False
+
+              for page in PAGES:
+                  if verifier_page(etat, page, premier, resume, pages_match):
+                      quelque_chose = True
+
+              # on garde en mémoire les pages du match trouvées, pour les revérifier à chaque fois
+              pages_match |= set(etat["pages_match"])
+              etat["pages_match"] = sorted(pages_match)[:6]
+
+              if PAGE_DU_MATCH:
+                  if verifier_page_match(etat, PAGE_DU_MATCH, resume, auto=False):
+                      quelque_chose = True
+                  pages_match.discard(PAGE_DU_MATCH)
+              for u in sorted(pages_match)[:4]:
+                  if verifier_page_match(etat, u, resume, auto=True):
+                      quelque_chose = True
+
+              heure = maintenant.strftime("%d/%m à %Hh%M")
+              ecoule = (time.time() - float(etat.get("dernier_statut", 0))) / 60
+              message = "\n".join(resume) + f"\n\nVérifié le {heure}."
+
+              if premier:
+                  notifier("✅ Surveillance lancée",
+                           message + "\nJe vérifie toutes les 10 minutes et je te préviens dès que ça bouge.",
+                           3, ["white_check_mark"])
+                  etat["dernier_statut"] = time.time()
+              elif TEST_MANUEL or (STATUT_TOUTES_LES_MINUTES > 0 and ecoule >= STATUT_TOUTES_LES_MINUTES * 0.8):
+                  if quelque_chose:
+                      notifier("🟢 Il se passe quelque chose, va voir !", message, 4, ["soccer"])
+                  else:
+                      notifier("❌ Pas encore de places parcage", message, 1, ["hourglass"])
+                  etat["dernier_statut"] = time.time()
+
+              etat["demarre"] = True
+              etat.pop("plantage", None)
+              sauver_etat(etat)
+
+
+          def main():
+              try:
+                  verifier()
+              except Exception:
+                  traceback.print_exc()
+                  etat = charger_etat()
+                  if not etat.get("plantage"):
+                      notifier("⚠️ Le programme a un problème",
+                               "La vérification a planté. Regarde l'onglet Actions sur GitHub, ou renvoie-moi le message d'erreur.",
+                               3, ["warning"])
+                      etat["plantage"] = True
+                      sauver_etat(etat)
+              sys.exit(0)  # jamais d'échec : sinon GitHub t'envoie un mail à chaque fois
+
+
+          if __name__ == "__main__":
+              main()
+          FIN_DU_SCRIPT
+          python3 surveillance.py
+
+      - name: Sauvegarder la mémoire
+        if: always() && hashFiles('etat.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: etat.json
+          key: etat-${{ github.run_id }}-${{ github.run_attempt }}
