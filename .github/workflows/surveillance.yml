@@ -2,7 +2,8 @@
 #  Surveillance du parcage Paris FC — PSG vs Paris FC, 12/12/2026
 #  Toutes les 5 minutes, GitHub lit la billetterie et les actus du PFC
 #  et t'envoie une notification sur ton téléphone (appli ntfy).
-#  Quand la réservation s'ouvre : alerte forte toutes les 5 min, jusqu'au bouton « J'ai vu, stop ».
+#  Places disponibles (bouton Réserver) : alerte forte répétée toutes les 5 min, jusqu'au bouton « J'ai vu, stop ».
+#  Le reste (match annoncé, actu) : une seule alerte, sans répétition.
 #  Ce programme N'ACHÈTE RIEN : c'est toi qui achètes avec ton compte.
 # =====================================================================
 name: Surveillance parcage PFC
@@ -310,6 +311,12 @@ jobs:
               ALARME_CE_TOUR.append(titre)
 
 
+          def alerte_unique(titre, message, lien=None):
+              """Alerte forte, envoyée une seule fois (pas de rappel, pas de bouton « J'ai vu »)."""
+              boutons = [{"action": "view", "label": "Ouvrir la page", "url": lien}] if lien else None
+              notifier(titre, message, 5, ["rotating_light", "soccer"], lien, boutons)
+
+
           def deja_vu(depuis):
               """Regarde si tu as appuyé sur « J'ai vu » depuis le début de l'alarme."""
               if not NTFY_TOPIC:
@@ -446,8 +453,8 @@ jobs:
                               if psg and cible:
                                   pages_match.add(u)
                       if psg and cible:
-                          alarme(etat, f"🚨 Nouvelle page PSG - Paris FC sur {nom} !",
-                                 f"{t}\n{u}\n\nVa voir tout de suite avec ton compte abonné.", u)
+                          alerte_unique(f"🚨 Nouvelle page PSG - Paris FC sur {nom} !",
+                                        f"{t}\n{u}\n\nVa voir tout de suite avec ton compte abonné.", u)
                       elif psg:
                           notifier(f"👀 Nouvelle page qui parle du PSG ({nom})",
                                    f"{t}\n{u}\n\nVérifie que c'est bien le match du 12 décembre au Parc.",
@@ -469,9 +476,9 @@ jobs:
                       if ex["fort"]:
                           vu_maintenant = True
                           if not etat["match_vu"].get(url):
-                              alarme(etat, f"🚨 PSG - Paris FC apparaît sur {nom} !",
-                                     f"{ex['texte']}\n\nC'est peut-être juste l'annonce du match : connecte-toi "
-                                     "avec ton compte abonné et regarde s'il y a un bouton pour acheter.", url)
+                              alerte_unique(f"🚨 PSG - Paris FC apparaît sur {nom} !",
+                                            f"{ex['texte']}\n\nC'est peut-être juste l'annonce du match : connecte-toi "
+                                            "avec ton compte abonné et regarde s'il y a un bouton pour acheter.", url)
                               etat["match_vu"][url] = True
                       elif nouveau and not premier:
                           notifier(f"👀 Le PSG est mentionné sur {nom}", ex["texte"], 4, ["eyes"], url)
