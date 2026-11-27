@@ -16,7 +16,7 @@ on:
 env:
   # ---------------- TES RÉGLAGES (tu peux modifier ici) ----------------
   NTFY_TOPIC: "parcage-pfc-2xep72ubcr"   # le nom à taper dans l'appli ntfy pour recevoir les notifs
-  STATUT_TOUTES_LES_MINUTES: "60"        # message silencieux "pas encore" : 5 = à chaque vérif, 10 = toutes les 10 min, 60 = 1 fois/heure, 0 = jamais
+  STATUT_TOUTES_LES_MINUTES: "5"         # message de suivi SANS son : 5 = à chaque vérif, 60 = 1 fois/heure, 0 = jamais
   PAGE_DU_MATCH: ""                      # si tu trouves la page du match sur la billetterie, colle son adresse entre les guillemets
   FIN_SURVEILLANCE: "2026-12-12T19:30"   # après cette date, le programme s'arrête tout seul
   # ---------------------------------------------------------------------
@@ -567,8 +567,8 @@ jobs:
                            3, ["white_check_mark"])
                   etat["dernier_statut"] = time.time()
               elif TEST_MANUEL or (STATUT_TOUTES_LES_MINUTES > 0 and ecoule >= STATUT_TOUTES_LES_MINUTES * 0.8):
-                  if quelque_chose:
-                      notifier("🟢 Il se passe quelque chose, va voir !", message, 4, ["soccer"])
+                  if quelque_chose:  # message de suivi : toujours silencieux (les vraies alertes sont envoyées à part)
+                      notifier("🟢 Il se passe quelque chose, va voir !", message, 1, ["soccer"])
                   else:
                       notifier("❌ Pas encore de places parcage", message, 1, ["hourglass"])
                   etat["dernier_statut"] = time.time()
