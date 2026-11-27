@@ -61,6 +61,7 @@ jobs:
           import time
           import traceback
           import unicodedata
+          import http.cookiejar
           import urllib.error
           import urllib.request
           from datetime import datetime, timezone
@@ -86,7 +87,6 @@ jobs:
 
           PAGES = [
               {"nom": "Billetterie PFC", "url": "https://billetterie.parisfc.fr/fr/", "genre": "billetterie"},
-              {"nom": "Revente PFC (Seconde Chance)", "url": "https://secondechance.parisfc.fr/", "genre": "billetterie"},
               {"nom": "Actualités PFC", "url": "https://parisfc.fr/actualites/", "genre": "actus"},
           ]
           if os.environ.get("PAGES_JSON"):  # utilisé seulement pour les tests
@@ -180,13 +180,17 @@ jobs:
                   return [" ".join(l.split()) for l in texte.split("\n") if l.strip()]
 
 
+          # Un "navigateur" qui garde les cookies : certains sites redirigent en boucle sans eux
+          OUVREUR = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+
           def telecharger(url):
               requete = urllib.request.Request(url, headers={
                   "User-Agent": NAVIGATEUR,
                   "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
                   "Accept-Language": "fr-FR,fr;q=0.9",
               })
-              with urllib.request.urlopen(requete, timeout=30) as reponse:
+              with OUVREUR.open(requete, timeout=30) as reponse:
                   brut = reponse.read()
                   encodage = reponse.headers.get_content_charset() or "utf-8"
                   return reponse.geturl(), brut.decode(encodage, errors="replace")
@@ -194,6 +198,7 @@ jobs:
 
           def decrire_erreur(e):
               if isinstance(e, urllib.error.HTTPError):
+                  print(f"  -> code {e.code}, redirection vers : {e.headers.get('Location')}")
                   if e.code in (401, 403, 429):
                       return f"erreur {e.code} : le site bloque peut-être les programmes automatiques"
                   if e.code == 404:
