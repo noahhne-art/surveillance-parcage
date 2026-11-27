@@ -1,6 +1,6 @@
 # =====================================================================
 #  Surveillance du parcage Paris FC — PSG vs Paris FC, 12/12/2026
-#  Toutes les 10 minutes, GitHub lit la billetterie et les actus du PFC
+#  Toutes les 5 minutes, GitHub lit la billetterie et les actus du PFC
 #  et t'envoie une notification sur ton téléphone (appli ntfy).
 #  Ce programme N'ACHÈTE RIEN : c'est toi qui achètes avec ton compte.
 # =====================================================================
@@ -8,13 +8,13 @@ name: Surveillance parcage PFC
 
 on:
   schedule:
-    - cron: "3-59/10 * * * *"   # toutes les 10 minutes (GitHub peut parfois avoir un peu de retard)
+    - cron: "2-59/5 * * * *"    # toutes les 5 minutes (le minimum de GitHub ; il peut parfois avoir un peu de retard)
   workflow_dispatch:            # bouton "Run workflow" pour faire un test
 
 env:
   # ---------------- TES RÉGLAGES (tu peux modifier ici) ----------------
   NTFY_TOPIC: "parcage-pfc-2xep72ubcr"   # le nom à taper dans l'appli ntfy pour recevoir les notifs
-  STATUT_TOUTES_LES_MINUTES: "10"        # message silencieux "pas encore" : 10 = à chaque vérif, 60 = 1 fois/heure, 0 = jamais
+  STATUT_TOUTES_LES_MINUTES: "60"        # message silencieux "pas encore" : 5 = à chaque vérif, 10 = toutes les 10 min, 60 = 1 fois/heure, 0 = jamais
   PAGE_DU_MATCH: ""                      # si tu trouves la page du match sur la billetterie, colle son adresse entre les guillemets
   FIN_SURVEILLANCE: "2026-12-12T19:30"   # après cette date, le programme s'arrête tout seul
   # ---------------------------------------------------------------------
@@ -47,7 +47,7 @@ jobs:
           """
           Surveillance du parcage Paris FC : PSG - Paris FC, samedi 12/12/2026, Parc des Princes.
 
-          Ce programme N'ACHÈTE RIEN. Toutes les 10 minutes, il lit des pages publiques
+          Ce programme N'ACHÈTE RIEN. Toutes les 5 minutes, il lit des pages publiques
           du Paris FC et t'envoie une notification sur ton téléphone (appli ntfy) dès
           que quelque chose apparaît. Ensuite, c'est toi qui te connectes avec ton
           compte abonné et qui achètes.
@@ -310,7 +310,7 @@ jobs:
                       notifier(
                           f"⚠️ {nom} illisible",
                           f"Je n'arrive pas à lire {url}\n({res['erreur']}).\n"
-                          "Je continue d'essayer toutes les 10 min. En attendant, regarde aussi toi-même.",
+                          "Je continue d'essayer toutes les 5 min. En attendant, regarde aussi toi-même.",
                           3, ["warning"], url,
                       )
                   etat["erreurs"][url] = res["erreur"]
@@ -489,7 +489,7 @@ jobs:
 
               if premier:
                   notifier("✅ Surveillance lancée",
-                           message + "\nJe vérifie toutes les 10 minutes et je te préviens dès que ça bouge.",
+                           message + "\nJe vérifie toutes les 5 minutes et je te préviens dès que ça bouge.",
                            3, ["white_check_mark"])
                   etat["dernier_statut"] = time.time()
               elif TEST_MANUEL or (STATUT_TOUTES_LES_MINUTES > 0 and ecoule >= STATUT_TOUTES_LES_MINUTES * 0.8):
